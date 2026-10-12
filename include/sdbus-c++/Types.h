@@ -27,6 +27,13 @@
 #ifndef SDBUS_CXX_TYPES_H_
 #define SDBUS_CXX_TYPES_H_
 
+// C++26 reflection (P2996) allows SDBUSCPP_REGISTER_STRUCT to be used without a member list
+#if defined(__cpp_impl_reflection)
+    #define SDBUSCPP_HAS_REFLECTION 1
+#else
+    #define SDBUSCPP_HAS_REFLECTION 0
+#endif
+
 #include <sdbus-c++/Message.h>
 #include <sdbus-c++/TypeTraits.h>
 
@@ -37,6 +44,9 @@
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#if SDBUSCPP_HAS_REFLECTION
+#include <meta>
+#endif
 
 namespace sdbus {
 
@@ -464,8 +474,28 @@ struct std::tuple_size<sdbus::Struct<ValueTypes...>> // NOLINT(cert-dcl58-cpp): 
  *
  * Up to 16 struct members are supported by the macro.
  *
+ * With C++26 reflection (e.g. GCC 16 or newer with `-std=c++26 -freflection`)
+ * the member list may be omitted:
+ *
+ * SDBUSCPP_REGISTER_STRUCT(foo::ABC);
+ *
+ * In that case all non-static data members of the struct are used, in declaration
+ * order, and there is no limit on their number. If the compiler does not provide
+ * reflection, omitting the member list is a compile-time error.
+ *
  ***********************************************/
+#if __cplusplus >= 202002L // __VA_OPT__ is needed to tell "no member list" from "one member"
 #define SDBUSCPP_REGISTER_STRUCT(STRUCT, ...)                                                                                                           \
+    SDBUSCPP_PP_CAT(SDBUSCPP_REGISTER_STRUCT_, SDBUSCPP_PP_MEMBERS_SUFFIX(__VA_ARGS__))(STRUCT __VA_OPT__(,) __VA_ARGS__)                               \
+    /**/
+#define SDBUSCPP_PP_FIRST(A, ...) A
+#define SDBUSCPP_PP_MEMBERS_SUFFIX(...) SDBUSCPP_PP_FIRST(__VA_OPT__(WITH_MEMBERS,) WITHOUT_MEMBERS)
+#else // Pre-C++20: unchanged behavior, the member list is mandatory
+#define SDBUSCPP_REGISTER_STRUCT(STRUCT, ...) SDBUSCPP_REGISTER_STRUCT_WITH_MEMBERS(STRUCT, __VA_ARGS__)
+#endif
+
+// The original SDBUSCPP_REGISTER_STRUCT, used when the member list is given. The body is unchanged.
+#define SDBUSCPP_REGISTER_STRUCT_WITH_MEMBERS(STRUCT, ...)                                                                                              \
     namespace sdbus {                                                                                                                                   \
         static_assert(SDBUSCPP_PP_NARG(__VA_ARGS__) <= 16,                                                                                              \
                      "Not more than 16 struct members are supported, please open an issue if you need more");                                           \
@@ -519,6 +549,76 @@ struct std::tuple_size<sdbus::Struct<ValueTypes...>> // NOLINT(cert-dcl58-cpp): 
         }                                                                                                                                               \
     }                                                                                                                                                   \
     /**/
+
+// Used when only the struct is given (C++20 and newer): members are discovered via C++26 reflection.
+// The helpers in sdbus::detail are defined at the end of this file.
+#if SDBUSCPP_HAS_REFLECTION
+
+#define SDBUSCPP_REGISTER_STRUCT_WITHOUT_MEMBERS(STRUCT)                                                                                                \
+    namespace sdbus {                                                                                                                                   \
+                                                                                                                                                        \
+        template <>                                                                                                                                     \
+        struct signature_of<STRUCT>                                                                                                                     \
+            : detail::struct_signature_base<STRUCT>                                                                                                     \
+        {};                                                                                                                                             \
+                                                                                                                                                        \
+        inline auto as_dictionary_if_struct(const STRUCT& object)                                                                                       \
+        {                                                                                                                                               \
+            return as_dictionary<STRUCT>(object);                                                                                                       \
+        }                                                                                                                                               \
+                                                                                                                                                        \
+        inline Message& operator<<(Message& msg, const STRUCT& items)                                                                                   \
+        {                                                                                                                                               \
+            return msg << sdbus::Struct{detail::member_refs(items)};                                                                                    \
+        }                                                                                                                                               \
+                                                                                                                                                        \
+        inline Message& operator<<(Message& msg, const as_dictionary<STRUCT>& s)                                                                        \
+        {                                                                                                                                               \
+            if constexpr (!nested_struct_as_dict_serialization_v<STRUCT>)                                                                               \
+                return detail::serialize_as_dict(msg, s.m_struct,                                                                                       \
+                    [](const auto& member) { return Variant{member}; });                                                                                \
+            else                                                                                                                                        \
+                return detail::serialize_as_dict(msg, s.m_struct,                                                                                       \
+                    [](const auto& member) { return Variant{as_dictionary_if_struct(member)}; });                                                       \
+        }                                                                                                                                               \
+                                                                                                                                                        \
+        inline Message& operator>>(Message& msg, STRUCT& s)                                                                                             \
+        {                                                                                                                                               \
+            /* First, try to deserialize as a struct */                                                                                                 \
+            if (msg.peekType().first == signature_of<STRUCT>::type_value)                                                                               \
+            {                                                                                                                                           \
+                Struct sdbusStruct{detail::member_refs(s)};                                                                                             \
+                return msg >> sdbusStruct;                                                                                                              \
+            }                                                                                                                                           \
+                                                                                                                                                        \
+            /* Otherwise try to deserialize as a dictionary of strings to variants */                                                                   \
+            return msg.deserializeDictionary<std::string, Variant>([&s](const auto& dictEntry)                                                          \
+            {                                                                                                                                           \
+                const std::string& key = dictEntry.first;                                                                                               \
+                const Variant& value = dictEntry.second;                                                                                                \
+                                                                                                                                                        \
+                /* This also handles members which are structs serialized as dict of strings to variants, recursively */                                \
+                const bool found = detail::deserialize_member(s, key, value);                                                                           \
+                SDBUS_THROW_ERROR_IF( !found && strict_dict_as_struct_deserialization_v<STRUCT>                                                         \
+                                    , "Failed to deserialize struct from a dictionary: could not find field '" + key                                    \
+                                        + "' in struct '" + std::string{std::meta::display_string_of(^^STRUCT)} + "'"                                   \
+                                    , EINVAL );                                                                                                         \
+            });                                                                                                                                         \
+        }                                                                                                                                               \
+    }                                                                                                                                                   \
+    /**/
+
+#else // !SDBUSCPP_HAS_REFLECTION
+
+#define SDBUSCPP_REGISTER_STRUCT_WITHOUT_MEMBERS(STRUCT)                                                                                                \
+    static_assert(false,                                                                                                                                \
+        "SDBUSCPP_REGISTER_STRUCT(" #STRUCT ") was called without a member list, which requires C++26 reflection, "                                     \
+        "but reflection is not enabled in this compiler/configuration. Enable it with"                                                                  \
+        "GCC 16 or newer: `-std=c++26 -freflection` or list all members explicitly: "                                                                   \
+        "SDBUSCPP_REGISTER_STRUCT(" #STRUCT ", member1, member2, ...)")                                                                                 \
+    /**/
+
+#endif // SDBUSCPP_HAS_REFLECTION
 
 /********************************************//**
  * @name SDBUSCPP_ENABLE_RELAXED_DICT2STRUCT_DESERIALIZATION
@@ -610,5 +710,75 @@ struct std::tuple_size<sdbus::Struct<ValueTypes...>> // NOLINT(cert-dcl58-cpp): 
 #define SDBUSCPP_PP_SPACE
 
 // NOLINTEND(cppcoreguidelines-macro-usage)
+
+#if SDBUSCPP_HAS_REFLECTION
+
+// Helpers for SDBUSCPP_REGISTER_STRUCT(STRUCT) without a member list: the members of STRUCT are
+// discovered with C++26 reflection (P2996) instead of being listed by the user.
+// Needs: P2996 (reflection), P1306 (expansion statements), P3491 (std::define_static_array).
+namespace sdbus::detail {
+
+    // All non-static data members of T, in declaration order, as a constexpr array of reflections.
+    // unchecked(): private members are not silently skipped, the splices below fail to compile instead.
+    template <typename T>
+    inline constexpr auto struct_members_v = std::define_static_array(
+        std::meta::nonstatic_data_members_of(^^T, std::meta::access_context::unchecked()));
+
+    // Base class for signature_of<T>: signature_of<sdbus::Struct<M1, M2, ...>> with the member types
+    // spliced in one by one (equivalent to what SDBUSCPP_STRUCT_MEMBER_TYPES produces).
+    template <typename T, typename Seq = std::make_index_sequence<struct_members_v<T>.size()>>
+    struct struct_signature_base;
+
+    template <typename T, std::size_t... Is>
+    struct struct_signature_base<T, std::index_sequence<Is...>>
+        : signature_of<sdbus::Struct<typename [: std::meta::type_of(struct_members_v<T>[Is]) :]...>>
+    {
+        static_assert(sizeof...(Is) > 0, "D-Bus structs must have at least one member");
+    };
+
+    // Replacement for SDBUSCPP_STRUCT_MEMBERS: std::forward_as_tuple(obj.m1, obj.m2, ...)
+    template <typename T>
+    constexpr auto member_refs(T& obj)
+    {
+        using U = std::remove_cv_t<T>;
+        return [&obj]<std::size_t... Is>(std::index_sequence<Is...>)
+        {
+            return std::forward_as_tuple(obj.[: struct_members_v<U>[Is] :]...);
+        }(std::make_index_sequence<struct_members_v<U>.size()>{});
+    }
+
+    // Replacement for SDBUSCPP_STRUCT_MEMBERS_AS_(NESTED_)DICT_ENTRIES.
+    // `toVariant` comes from the macro, so that the lookup of as_dictionary_if_struct() for nested structs
+    // happens at the registration site, like in the original macro.
+    // `Msg` is a template parameter so this does not depend on the include order of Message.h and Types.h.
+    template <typename Msg, typename T, typename ToVariant>
+    Msg& serialize_as_dict(Msg& msg, const T& obj, ToVariant toVariant)
+    {
+        return [&]<std::size_t... Is>(std::index_sequence<Is...>) -> Msg&
+        {
+            return msg.template serializeDictionary<std::string, Variant>(
+                { { std::string{std::meta::identifier_of(struct_members_v<T>[Is])},
+                    toVariant(obj.[: struct_members_v<T>[Is] :]) }... });
+        }(std::make_index_sequence<struct_members_v<T>.size()>{});
+    }
+
+    // Replacement for SDBUSCPP_FIND_AND_DESERIALIZE_STRUCT_MEMBERS. Returns false if no member matches `key`.
+    template <typename T>
+    bool deserialize_member(T& obj, const std::string& key, const Variant& value)
+    {
+        template for (constexpr auto member : struct_members_v<T>)
+        {
+            if (key == std::meta::identifier_of(member))
+            {
+                obj.[: member :] = value.get<typename [: std::meta::type_of(member) :]>();
+                return true;
+            }
+        }
+        return false;
+    }
+
+} // namespace sdbus::detail
+
+#endif // SDBUSCPP_HAS_REFLECTION
 
 #endif /* SDBUS_CXX_TYPES_H_ */

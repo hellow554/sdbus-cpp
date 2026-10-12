@@ -140,6 +140,16 @@ namespace my {
 
         friend bool operator==(const NestedStruct& lhs, const NestedStruct& rhs) = default;
     };
+
+    struct AnotherStruct
+    {
+        int i{};
+        std::string s;
+        std::map<std::string, Enum> me;
+        Struct x;
+
+        friend bool operator==(const AnotherStruct&, const AnotherStruct&) = default;
+    };
 } // namespace my
 
 SDBUSCPP_REGISTER_STRUCT(my::Struct, i, s, l, e); // NOLINT(readability-identifier-length)
@@ -149,6 +159,10 @@ SDBUSCPP_REGISTER_STRUCT(my::RelaxedStruct, i, s, l, e); // NOLINT(readability-i
 
 SDBUSCPP_ENABLE_NESTED_STRUCT2DICT_SERIALIZATION(my::NestedStruct);
 SDBUSCPP_REGISTER_STRUCT(my::NestedStruct, i, s, e, x); // NOLINT(readability-identifier-length)
+
+#ifdef SDBUSCPP_HAS_REFLECTION
+SDBUSCPP_REGISTER_STRUCT(my::AnotherStruct);
+#endif
 
 /*-------------------------------------*/
 /* --          TEST CASES           -- */
@@ -557,6 +571,24 @@ TEST(AMessage, CanCarryNestedUserDefinedStruct)
 
     ASSERT_THAT(dataRead, Eq(dataWritten));
 }
+
+#ifdef SDBUSCPP_HAS_REFLECTION
+#pragma error "NOASD"
+TEST(AMessage, CheckReflectionBasedImplementation)
+{
+    auto msg = sdbus::createPlainMessage();
+
+    const my::AnotherStruct dataWritten{};
+
+    msg << dataWritten;
+    msg.seal();
+
+    my::AnotherStruct dataRead;
+    msg >> dataRead;
+
+    ASSERT_THAT(dataRead, Eq(dataWritten));
+}
+#endif
 
 TEST(AMessage, CanSerializeUserDefinedStructAsDictionaryOfStringsToVariants)
 {

@@ -105,6 +105,8 @@ target_compile_definitions(sdbus-c++-unit-tests PRIVATE
     SDBUS_${SDBUS_IMPL}
     SDBUS_HEADER=<${SDBUS_IMPL}/sd-bus.h>)
 target_link_libraries(sdbus-c++-unit-tests sdbus-c++-objlib GTest::gmock)
+target_compile_options(sdbus-c++-unit-tests PRIVATE -freflection)
+set_property(TARGET sdbus-c++-unit-tests PROPERTY CXX_STANDARD 26)
 
 add_executable(sdbus-c++-integration-tests ${INTEGRATIONTESTS_SRCS})
 target_compile_definitions(sdbus-c++-integration-tests PRIVATE
